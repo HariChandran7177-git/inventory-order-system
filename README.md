@@ -361,6 +361,7 @@ E2E tests run in-process by default. Set `LIVE_TEST=true` to run them against th
 - ⚙️ [**Local Setup & Runbook**](./docs/SETUP.md) — Step-by-step setup guide for native Windows, macOS, and Linux.
 - 🧪 [**Testing Guide**](./docs/TESTING.md) — 4-tier testing hierarchy and mock execution details.
 - 🚢 [**Deployment Guide**](./docs/DEPLOYMENT.md) — Production requirements, connection pooling, and security hardening.
+- 🗺️ [**Roadmap**](./docs/ROADMAP.md) — What to fix, what to improve, and where AI fits.
 
 ---
 
