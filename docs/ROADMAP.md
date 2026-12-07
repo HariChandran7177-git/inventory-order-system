@@ -2,6 +2,7 @@
 
 Goal: a portfolio store that shows one thing well, selling limited stock safely when things go wrong.
 Work top to bottom. An item is done only when its check passes.
+Every option, with the architectures compared: [UPGRADES.md](./UPGRADES.md).
 
 Status on 2026-12-07: 148 tests pass, frontend lint and build pass. The full stack with real
 Redis and PostgreSQL has not been verified yet.
