@@ -29,10 +29,10 @@ frontend/
 │   │   ├── NotFound.jsx          # 404 handler with return home navigation
 │   │   ├── Orders.jsx            # Order history, status badges & cancellations
 │   │   ├── ProductEdit.jsx       # Admin product modification form
-│   │   ├── products.jsx          # Admin inventory table with search & category badges
-│   │   ├── products_create.jsx   # Admin new product creation form
+│   │   ├── Products.jsx          # Admin inventory table with search & category badges
+│   │   ├── ProductsCreate.jsx    # Admin new product creation form
 │   │   ├── ProductsStore.jsx     # Customer storefront grid, category filters & quick view
-│   │   └── wrapper.jsx           # Application shell, sticky navbar & cart trigger
+│   │   └── Wrapper.jsx           # Application shell, sticky navbar & cart trigger
 │   ├── context/
 │   │   └── CartContext.jsx       # Cart state, item quantities & price computation
 │   ├── utils/
@@ -71,7 +71,7 @@ frontend/
 - Actions: **Add Product** (`/admin/create`), **Edit Product** (`/admin/edit/:id`), and **Delete Product** with confirmation.
 
 ### 4. Order Tracking & History (`/orders`)
-- Chronological order ledger showing Order #, Product ID, Quantity, Unit Price, Platform Fee (1.5%), Total Amount, Status Badge (`Completed`, `Pending`, `Refunded`), and Placement Date.
+- Chronological order ledger showing Order #, Product ID, Quantity, Unit Price, Platform Fee (1.5%), Total Amount, Status Badge (`CONFIRMED`; in progress: `PENDING`, `RESERVED`; `FAILED` / `EXPIRED`), and Placement Date.
 - Cancel / Delete action button.
 
 ---

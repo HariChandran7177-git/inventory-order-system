@@ -10,8 +10,8 @@ The **Inventory Microservice** is a high-performance catalog management and stoc
 - **Framework:** FastAPI (Modern asynchronous lifespan handlers)
 - **Primary Database:** Redis (Redis OM HashModel)
 - **Caching Layer:** `fastapi-cache2` with RedisBackend (600s TTL Cache-Aside)
-- **Message Broker:** Redis Streams (`order_completed` consumer group)
-- **Concurrency Control:** Atomic Lua Script (`LUA_ATOMIC_DECREMENT`)
+- **Message Broker:** Redis Streams (publishes `reservation_released`, consumes `order_failed`)
+- **Concurrency Control:** Atomic Lua scripts in `app/lua/` (`reserve`, `confirm`, `release`)
 
 ---
 
@@ -68,12 +68,13 @@ Because Redis executes Lua scripts as a single atomic transaction on its single-
 
 ## 🔄 Event-Driven Background Worker
 
-The inventory background consumer (`inventory.app.workers.consumer`):
-1. **Startup PEL Recovery:** Inspects the consumer group's Pending Entries List (PEL) via `XAUTOCLAIM` to process any events left unacknowledged by a previously crashed consumer.
-2. **Stream Reading:** Continuously reads from the `order_completed` stream using `XREADGROUP`.
-3. **Atomic Decrement:** Invokes `LUA_ATOMIC_DECREMENT` to update Redis stock.
-4. **Compensation Trigger:** If stock is insufficient, it publishes a `refund_order` compensation event to Redis Streams so the Payment Service can refund the customer.
-5. **Acknowledgement:** Calls `XACK` only after stock is safely updated.
+The inventory background consumer (`inventory.app.workers.consumer`) is the safety net for failed orders:
+1. **Startup PEL Recovery:** reclaims events a crashed consumer left unacknowledged (`XAUTOCLAIM`).
+2. **Stream Reading:** reads the `order_failed` stream with `XREADGROUP`.
+3. **Release:** releases the order's reservation via `release.lua`. Payment normally does this over HTTP already; release is idempotent, so a repeat is a no-op, and a release whose HTTP call was lost still happens.
+4. **Acknowledgement:** `XACK` after handling. "Nothing to release" is acknowledged too; unexpected errors leave the event in the PEL for retry.
+
+Stock reservations themselves happen synchronously in `POST /reservations` (see `docs/API.md` §1.7–1.11, including the `GET /reservations/audit` invariant check and the `POST /reservations/expire` reaper).
 
 ---
 

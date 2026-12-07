@@ -1,27 +1,23 @@
 import pytest
 from fastapi.testclient import TestClient
 from payment.app.models.models import Order
-from tests.conftest import MockAsyncSession
+from tests.conftest import MockAsyncSession, place_order
 
 
-def test_create_order_pending_lifecycle(integrated_client: TestClient, inventory_client: TestClient):
+def test_create_order_confirmed_lifecycle(integrated_client: TestClient, inventory_client: TestClient):
     """
-    Tier 1: Verify order creation against valid inventory yields status 'pending'.
+    Tier 1: Two-step checkout against valid inventory yields a CONFIRMED order with correct fees.
     """
     prod = inventory_client.post(
         "/inventory/product",
         json={"name": "Ergonomic Chair", "price": 250.0, "quantity": 10},
     ).json()
 
-    order_payload = {
-        "product_id": prod["pk"],
-        "order_quantity": 2,
-    }
-    response = integrated_client.post("/orders/", json=order_payload)
+    response = place_order(integrated_client, prod["pk"], 2, prod["price"])
     assert response.status_code == 200
     data = response.json()
     assert data["order_id"] is not None
-    assert data["status"] == "pending"
+    assert data["status"] == "CONFIRMED"
     assert data["product_id"] == prod["pk"]
     assert data["order_quantity"] == 2
     assert data["price"] == 250.0
@@ -77,28 +73,28 @@ def test_list_all_orders(payment_client: TestClient, mock_session: MockAsyncSess
 
 def test_update_order_status(payment_client: TestClient, mock_session: MockAsyncSession):
     """
-    Tier 1: Verify updating an order's status to 'completed'.
+    PENDING -> COMPLETED would mark an unpaid order done, so the state machine rejects it.
     """
     o = Order(product_id="p3", price=15.0, fee_per_unit=3.0, total=18.0, order_quantity=1, status="pending")
     o.order_id = 301
     mock_session.orders[301] = o
 
     response = payment_client.put("/orders/301", json={"status": "completed"})
-    assert response.status_code == 200
-    data = response.json()
-    assert data["order_id"] == 301
+    assert response.status_code == 409
+    assert payment_client.put("/orders/301", json={"status": "FAILED"}).status_code == 200
 
 
 def test_update_order_total(payment_client: TestClient, mock_session: MockAsyncSession):
     """
-    Tier 1: Verify updating an order's monetary total.
+    An order's total is fixed at checkout: updating it is rejected and the total is unchanged.
     """
     o = Order(product_id="p4", price=100.0, fee_per_unit=20.0, total=120.0, order_quantity=1, status="pending")
     o.order_id = 401
     mock_session.orders[401] = o
 
     response = payment_client.put("/orders/401", json={"total": 115.0})
-    assert response.status_code == 200
+    assert response.status_code == 422
+    assert mock_session.orders[401].total == 120.0
 
 
 def test_delete_order(payment_client: TestClient, mock_session: MockAsyncSession):

@@ -3,13 +3,16 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from fastapi_cache import FastAPICache
 from fastapi_cache.backends.redis import RedisBackend
 from loguru import logger
 
 from inventory.app.db.redis import CustomJsonCoder, get_redis_cache_client, get_redis_om_client
-from inventory.app.models.models import Product
-from inventory.app.routes.route import router
+from inventory.app.middleware import CorrelationLoggingMiddleware
+from inventory.app.models.models import HealthCheckResponse, Product
+from inventory.app.routes.route import reservations_router, router
+from inventory.app.services.reservation import reservation_manager
 
 # Initialize a variable to store the redis_cache instance
 redis_cache = None
@@ -34,6 +37,7 @@ async def lifespan(app: FastAPI):
     # Set model Redis database and prefix in meta
     Product.set_meta_attr(
         app.state.redis, global_key_prefix="inventory_order_system", model_key_prefix="inventory.Product")
+    reservation_manager.set_redis(app.state.redis)
     logger.debug("Redis connection initialized and stored in app.state")
 
     yield
@@ -61,19 +65,63 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["*"],
+    expose_headers=["X-Request-ID", "X-Order-ID"],
 )
+app.add_middleware(CorrelationLoggingMiddleware)
 
 
-@app.get("/health", tags=["health"])
-async def health_check() -> dict[str, str]:
+@app.get("/health", tags=["health"], response_model=HealthCheckResponse)
+async def health_check():
     """
-    Standard health check endpoint for container orchestration and uptime monitoring.
+    Active health check endpoint for container orchestration and uptime monitoring.
+    Actively probes Redis database connectivity via ping().
     """
-    return {"status": "ok", "service": "inventory"}
+    redis_client = getattr(app.state, "redis", None)
+    if redis_client is None:
+        try:
+            redis_client = Product.db()
+        except Exception:
+            pass
+
+    if redis_client is None:
+        return JSONResponse(
+            status_code=503,
+            content={
+                "status": "unhealthy",
+                "service": "inventory",
+                "error": "Redis client not initialized",
+            },
+        )
+
+    try:
+        ping_result = redis_client.ping()
+        if hasattr(ping_result, "__await__"):
+            ping_result = await ping_result
+        if not ping_result:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "status": "unhealthy",
+                    "service": "inventory",
+                    "error": "Redis ping failed",
+                },
+            )
+        return {"status": "ok", "service": "inventory", "redis": "connected"}
+    except Exception as exc:
+        logger.error(f"Inventory health probe failed: {exc}")
+        return JSONResponse(
+            status_code=503,
+            content={
+                "status": "unhealthy",
+                "service": "inventory",
+                "error": str(exc),
+            },
+        )
 
 
-# Include inventory routes
+# Include inventory and reservation routes
 app.include_router(router)
+app.include_router(reservations_router)
 
 
 def main() -> None:

@@ -1,34 +1,39 @@
 # Testing and Quality Checks
 
-## Executed results (2026-11-09)
+## Latest results (2026-12-02)
 
 | Check | Command | Result |
 |---|---|---|
-| Python unit, route, worker integration and e2e suite | `.venv\\Scripts\\python.exe -m pytest -q` | **64 passed in 2.03s**. Run had to execute outside the restricted sandbox because Windows `TestClient` socket-pair initialization hung inside it. |
-| Frontend production bundle | `npm run build:frontend` | **Passed** with Vite 6.4.5; generated `frontend/dist` including locally bundled Bootstrap Icons fonts. |
-| Frontend lint | `npm --workspace=frontend run lint` | **Passed**, no ESLint findings. |
-| Frontend dependency advisory scan | `npm audit --workspace=frontend` | Initially 3 high severity React Router dependency advisories. `npm audit fix --workspace=frontend` applied compatible updates; output: **0 vulnerabilities**. |
+| Python suite (unit, integration, e2e) | `npm test` or `python -m pytest -q` (venv active) | **133 passed in ~10 s, 0 warnings** |
+| Frontend lint | `npm --workspace=frontend run lint` | Passed, no ESLint findings |
+| Frontend production build | `npm run build:frontend` | Passed |
 
-The tests use in-memory Redis/PostgreSQL substitutes and ASGI test clients from `tests/conftest.py`; they verify application behavior but do not prove real Redis/PostgreSQL interoperability or a full browser workflow. No frontend component test runner or Playwright suite is configured.
+## How the tests run without Redis or PostgreSQL
 
-## Coverage represented by the existing suite
+- **fakeredis + lupa**: an in-memory Redis that runs the *real* Lua scripts (`reserve.lua`, `confirm.lua`,
+  `release.lua`), so atomicity and idempotency are tested for real.
+- **MockAsyncSession** (`tests/conftest.py`): an in-memory stand-in for the SQLModel async session.
+- **In-process service calls**: Payment's HTTP calls to Inventory are routed straight into the Inventory
+  app (ASGI transport), so cross-service flows run without network ports.
+- `pytest.ini` sets the test paths and `pythonpath`, and filters redis-om's Pydantic-v1 deprecation warnings.
 
-- Inventory and payment route responses and CRUD paths.
-- Inventory create/update validation for blank names and negative price/quantity (422).
-- Fee calculation and order input/stock validation boundaries.
-- Inventory caching and product feature behavior.
-- Payment service behavior and health routes.
-- Redis stream worker processing and cross-feature cases.
-- End-to-end scenario tests for catalog browse, order placement, and simulated stock/order state progression.
+These prove application behaviour, not real Redis/PostgreSQL interoperability or a browser workflow.
+`tests/e2e` can run against a live stack with `LIVE_TEST=true`, but several of its assertions read the
+in-memory test database, so that mode is not wired into CI yet.
+
+## What is covered
+
+| Folder | Tests | Highlights |
+|---|---:|---|
+| `tests/unit/` | 52 | 1.5% fee rounding; checkout validation (price hike/drop, out of stock); **two valid tokens for the last unit → exactly one order wins**; input boundaries; reservation engine; reconciliation-worker scheduling and failure isolation |
+| `tests/integration/` | 21 | Route behaviour; payment decline releases stock; deleted product blocks checkout; admin price edit does not undo a reservation; admin restock keeps reconciliation clean; inventory worker releases on `order_failed`; payment worker expires in-flight orders on `reservation_released`; reaper releases only overdue reservations; stock audit invariant |
+| `tests/e2e/` | 60 | Tier 1 features · Tier 2 boundaries (tokens expired/tampered, sub-penny prices) · Tier 3 cross-feature (price change + depletion, payment failure restoration, TTL expiry) · Tier 4 scenarios (**100 buyers for 10 units**, delayed payment, abandoned checkout, discrepancy injection and alert) |
 
 ## Repeat checks
 
-From the project root in PowerShell:
-
 ```powershell
-.\.venv\Scripts\python.exe -m pytest -q
-npm run build:frontend
+# from the project root, with the virtual environment activated
+npm test
 npm --workspace=frontend run lint
-npm audit --workspace=frontend
+npm run build:frontend
 ```
-

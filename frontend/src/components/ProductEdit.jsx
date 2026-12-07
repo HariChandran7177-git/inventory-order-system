@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react"
 import { useNavigate, useParams, Link } from "react-router-dom"
-import { Wrapper } from "./wrapper"
+import { Wrapper } from "./Wrapper"
 import { inventoryApi } from "../api/client"
 
 export const ProductEdit = () => {

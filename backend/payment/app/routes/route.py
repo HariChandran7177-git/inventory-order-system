@@ -1,64 +1,72 @@
 from typing import List
 
-from fastapi import APIRouter, BackgroundTasks, HTTPException
+from fastapi import APIRouter, HTTPException
 
 from payment.app.db.postgresql import SessionDep
 from payment.app.models.models import (
+    CheckoutValidateRequest,
+    CheckoutValidateResponse,
     CheckoutValidationRequest,
     CheckoutValidationResponse,
+    CreateOrderRequest,
     Order,
-    OrderRequest,
     UpdateOrder,
 )
-from payment.app.services.process_service import ProcessService
-from payment.app.services.service import OrderService
+from payment.app.services.checkout import validate_checkout_item
+from payment.app.services.order import OrderService, OrderWorkflowService
+from payment.app.services.reconciliation import run_reconciliation as run_reconciliation_audit
 
-router = APIRouter(prefix="/orders", tags=["Orders"])
+router = APIRouter()
 
 
-@router.post("/validate", response_model=CheckoutValidationResponse)
-async def validate_checkout(payload: CheckoutValidationRequest):
+# ---------------------------------------------------------------------------
+# Stage 1: Checkout Validation
+# ---------------------------------------------------------------------------
+@router.post("/checkout/validate", response_model=CheckoutValidateResponse, tags=["Checkout"])
+async def validate_checkout_stage1(payload: CheckoutValidateRequest):
     """
-    Pre-payment validation gate:
-    Validates cart items against the live inventory for:
-    1. Stock sufficiency (alerts if requested quantity exceeds current stock).
-    2. Price fluctuations (alerts if prices hiked or dropped since item was added to cart).
-    Computes updated base price and 1.5% platform fee.
+    Stage 1 validation gate:
+    Validates requested product quantity and displayed price against live inventory.
+    Returns:
+    - 'valid' with HMAC-SHA256 token and fee/total calculations
+    - 'price_changed' if catalog price differs
+    - 'out_of_stock' if requested quantity exceeds current stock
+    """
+    return await validate_checkout_item(
+        product_id=payload.product_id,
+        quantity=payload.quantity,
+        displayed_price=payload.displayed_price,
+    )
+
+
+@router.post("/orders/validate", response_model=CheckoutValidationResponse, tags=["Orders"])
+async def validate_cart(payload: CheckoutValidationRequest):
+    """
+    Cart review (checkout step 1 in the UI): read-only, no token issued.
+    Checks every cart item against live stock and price and reports hikes, drops and shortages.
     """
     return await OrderService.validate_checkout_items(payload.items)
 
 
-@router.post("/", response_model=Order)
-async def create_order(order_req: OrderRequest, session: SessionDep, background_tasks: BackgroundTasks):
+# ---------------------------------------------------------------------------
+# Stage 2: Order Creation & Lifecycle
+# ---------------------------------------------------------------------------
+@router.post("/orders", response_model=Order, tags=["Orders"])
+@router.post("/orders/", response_model=Order, tags=["Orders"])
+async def create_order(order_req: CreateOrderRequest, session: SessionDep):
     """
-    Creates a new order.
-
-    Args:
-        order_req (OrderRequest): Order request details [order id and order quantity].
-        session (SessionDep): Database session dependency.
-
-    Returns:
-        Order: The newly created order.
+    Stage 2 order submission (requires the token from POST /checkout/validate):
+    verifies token -> PENDING -> reserves stock in Inventory (RESERVED) -> charges via
+    MockPaymentGateway -> confirms reservation -> CONFIRMED, or FAILED with stock released.
     """
-    order = await OrderService.order_request(order_req, session)
-
-    if order.order_id is not None:
-        background_tasks.add_task(ProcessService.process_order, order.order_id)
-
-    return order
+    return await OrderWorkflowService.create_stage2_order(order_req, session)
 
 
-@router.get("/{order_id}", response_model=Order)
-async def get_order(order_id: int, session: SessionDep):
+@router.get("/orders/{order_id}", response_model=Order, tags=["Orders"])
+async def get_order(order_id: str, session: SessionDep):
     """
-    Retrieves an order by order_id.
-
-    Args:
-        order_id (int): ID of the order.
-        session (Session): Database session.
-
-    Returns:
-        Order: Found order or raises HTTP 404.
+    Retrieves an order by UUID or integer ID.
+    Returns HTTP 404 if order is not found.
     """
     order = await OrderService.get_order(order_id, session)
     if not order:
@@ -66,32 +74,20 @@ async def get_order(order_id: int, session: SessionDep):
     return order
 
 
-@router.get("/", response_model=List[Order])
+@router.get("/orders", response_model=List[Order], tags=["Orders"])
+@router.get("/orders/", response_model=List[Order], tags=["Orders"])
 async def get_all_orders(session: SessionDep):
     """
     Retrieves all orders.
-
-    Args:
-        session (Session): Database session.
-
-    Returns:
-        List[Order]: List of all orders.
     """
     return await OrderService.get_all_orders(session)
 
 
-@router.put("/{order_id}", response_model=Order)
-async def update_order(order_id: int, updated_data: UpdateOrder, session: SessionDep):
+@router.put("/orders/{order_id}", response_model=Order, tags=["Orders"])
+async def update_order(order_id: str, updated_data: UpdateOrder, session: SessionDep):
     """
-    Updates an existing order.
-
-    Args:
-        order_id (int): ID of the order to update.
-        updated_data (Order): Updated order details.
-        session (Session): Database session.
-
-    Returns:
-        Order: Updated order or raises HTTP 404.
+    Updates an existing order, enforcing strict state machine transitions.
+    Rejects illegal transitions with HTTP 409 Conflict.
     """
     order = await OrderService.update_order(order_id, updated_data, session)
     if not order:
@@ -99,19 +95,27 @@ async def update_order(order_id: int, updated_data: UpdateOrder, session: Sessio
     return order
 
 
-@router.delete("/{order_id}", response_model=dict)
-async def delete_order(order_id: int, session: SessionDep):
+@router.delete("/orders/{order_id}", response_model=dict, tags=["Orders"])
+async def delete_order(order_id: str, session: SessionDep):
     """
     Deletes an order.
-
-    Args:
-        order_id (int): ID of the order.
-        session (Session): Database session.
-
-    Returns:
-        dict: Confirmation message or raises HTTP 404.
     """
-    deleted_order = await OrderService.delete_order(order_id, session)
-    if not deleted_order:
+    deleted = await OrderService.delete_order(order_id, session)
+    if not deleted:
         raise HTTPException(status_code=404, detail=f"Order with id {order_id} not found")
-    return deleted_order
+    return deleted
+
+
+# ---------------------------------------------------------------------------
+# Post-Peak Reconciliation Trigger
+# ---------------------------------------------------------------------------
+@router.post("/reconciliation/run", tags=["Reconciliation"])
+async def run_reconciliation(session: SessionDep):
+    """
+    Post-peak reconciliation:
+    1. Reads Inventory's stock audit (GET /reservations/audit) and flags STOCK_MISMATCH products.
+    2. Flags ORPHANED_RESERVATION: active reservations whose order is FAILED or EXPIRED.
+    3. Persists discrepancies to PostgreSQL 'reconciliation_reports'.
+    4. Emits stock mismatches to the Redis stream 'reconciliation_alerts'.
+    """
+    return await run_reconciliation_audit(session)

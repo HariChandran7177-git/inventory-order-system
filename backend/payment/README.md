@@ -10,8 +10,8 @@ The **Payment Microservice** governs order registration, fee and tax computation
 - **Framework:** FastAPI (Asynchronous lifespan handlers)
 - **Primary Database:** PostgreSQL 16
 - **ORM / Data Layer:** SQLModel (SQLAlchemy 2.0 Async) + `asyncpg` connection pooling
-- **Message Broker:** Redis Streams (`order_completed` publisher & `refund_order` consumer)
-- **Inter-Service Client:** `httpx.AsyncClient` with timeout boundaries
+- **Message Broker:** Redis Streams (publishes `order_confirmed`, `order_failed`, `reconciliation_alerts`; consumes `reservation_released`)
+- **Inter-Service Client:** `services/inventory_client.py`: HTTPX with timeout and connection retries
 
 ---
 
@@ -27,11 +27,16 @@ backend/payment/
 │   │   └── models.py             # SQLModel Order table & Pydantic request/response schemas
 │   ├── routes/
 │   │   └── route.py              # Order lifecycle HTTP endpoints & /health probe
+│   ├── events/
+│   │   └── producer.py           # Publishes order_confirmed / order_failed / reconciliation_alerts
 │   ├── services/
-│   │   ├── service.py            # Order placement, fee computation & database persistence
-│   │   └── stream_service.py     # Redis Stream event publisher (XADD)
+│   │   ├── checkout.py           # Stage 1: live check + signed token (requires VALIDATION_SECRET_KEY)
+│   │   ├── order.py              # Stage 2 saga: token -> reserve -> pay -> confirm/release; state machine
+│   │   ├── reconciliation.py     # Audit via Inventory's /reservations/audit + orphaned reservations
+│   │   ├── inventory_client.py   # HTTP client settings for Inventory calls
+│   │   └── payment_gateway.py    # Mock gateway (success / failure / delay)
 │   ├── workers/
-│   │   └── consumer.py           # Background refund consumer (refund compensation handler)
+│   │   └── consumer.py           # reservation_released -> marks in-flight orders EXPIRED
 │   └── main.py                   # FastAPI application root & lifespan context
 └── requirements.txt              # Pinned microservice dependencies
 ```
@@ -70,22 +75,30 @@ sequenceDiagram
     participant Pay as Payment API (Port 8001)
     participant Inv as Inventory API (Port 8000)
     participant PG as PostgreSQL (Port 5432)
-    participant RS as Redis Stream (order_completed)
+    participant RS as Redis Streams
 
-    UI->>Pay: POST /orders/ {product_id, order_quantity}
-    Pay->>Inv: GET /inventory/product/{id} (Validate price & stock)
-    Inv-->>Pay: 200 OK {price, stock}
-    Pay->>Pay: Calculate 1.5% platform fee & total
-    Pay->>PG: INSERT INTO orders (status='pending')
-    PG-->>Pay: Order saved (order_id: 101)
-    Pay->>RS: XADD order_completed {order_id: 101, qty: 2}
-    Pay-->>UI: 200 OK (Status: Pending)
+    UI->>Pay: POST /checkout/validate {product_id, quantity, displayed_price}
+    Pay->>Inv: GET /inventory/product/{id}
+    Pay-->>UI: status valid + signed token (price locked 5 min)
+    UI->>Pay: POST /orders/ {validation_token}
+    Pay->>PG: INSERT order (PENDING)
+    Pay->>Inv: POST /reservations (atomic reserve.lua)
+    Pay->>PG: status RESERVED
+    Pay->>Pay: charge via MockPaymentGateway
+    alt paid
+        Pay->>Inv: POST /reservations/{id}/confirm
+        Pay->>PG: status CONFIRMED + payment row
+        Pay->>RS: XADD order_confirmed
+    else declined / confirm refused
+        Pay->>PG: status FAILED + payment row
+        Pay->>Inv: POST /reservations/{id}/release
+        Pay->>RS: XADD order_failed
+    end
+    Pay-->>UI: order (CONFIRMED or FAILED)
 ```
 
-If downstream inventory depletion encounters a stock shortage during asynchronous processing:
-1. Inventory worker publishes `refund_order` event.
-2. Payment worker consumes `refund_order`.
-3. Payment worker executes an atomic SQL update: `UPDATE orders SET status = 'refunded' WHERE order_id = :id`.
+Abandoned checkouts: the reaper releases the expired reservation, Inventory emits `reservation_released`,
+and the payment worker marks the order `EXPIRED`.
 
 ---
 
@@ -93,12 +106,15 @@ If downstream inventory depletion encounters a stock shortage during asynchronou
 
 | Method | Endpoint | Description | Status Codes |
 | :---: | :--- | :--- | :--- |
-| `GET` | `/health` | Service health probe | `200` |
+| `GET` | `/health` | Service health probe | `200`, `503` |
+| `POST` | `/orders/validate` | Cart review for all items (read-only) | `200`, `502` |
+| `POST` | `/checkout/validate` | Stage 1: one item → signed token | `200`, `422`, `502` |
+| `POST` | `/orders/` | Stage 2: order with `validation_token` | `200`, `400`, `422`, `502` |
 | `GET` | `/orders/` | Retrieve all orders | `200` |
-| `GET` | `/orders/{order_id}` | Retrieve single order details | `200`, `404` |
-| `POST` | `/orders/` | Place a new order | `200`, `400`, `404`, `502` |
-| `PUT` | `/orders/{order_id}` | Update order status/total via `.returning()` | `200`, `404` |
-| `DELETE` | `/orders/{order_id}` | Cancel / remove order record | `200`, `404` |
+| `GET` | `/orders/{order_id}` | Retrieve single order | `200`, `404` |
+| `PUT` | `/orders/{order_id}` | Update order (state machine enforced) | `200`, `404`, `409` |
+| `DELETE` | `/orders/{order_id}` | Remove order record | `200`, `404` |
+| `POST` | `/reconciliation/run` | Audit stock, reservations and orders | `200`, `502` |
 
 ---
 
@@ -110,7 +126,7 @@ From the project root:
 # 1. Start Payment API (Port 8001 with auto-reload)
 npm run dev:payment
 
-# 2. Start Background Refund Consumer (Optional)
+# 2. Start the stream worker (reservation_released -> EXPIRED)
 npm run dev:payment-worker
 ```
 

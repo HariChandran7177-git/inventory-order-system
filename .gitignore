@@ -132,6 +132,8 @@ celerybeat.pid
 
 # Environments
 .env
+.env.*
+!.env.example
 .venv
 env/
 venv/
@@ -178,3 +180,18 @@ cython_debug/
 
 # react
 node_modules/
+dist/
+dist-ssr/
+*.local
+
+# Project specific
+scratch_user_prompt.txt
+postgres_data/
+redis_data/
+
+# Test & coverage artifacts
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+

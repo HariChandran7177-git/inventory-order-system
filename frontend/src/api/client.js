@@ -148,18 +148,40 @@ export const paymentApi = {
     return request(`${PAYMENT_BASE_URL}/orders/${orderId}`)
   },
 
-  async createOrder({ product_id, order_quantity }) {
-    const qty = parseInt(order_quantity, 10)
+  /**
+   * Stage 1 for one item: live price/stock check. When status is "valid" the response
+   * carries a signed token that locks product, quantity and price for the order.
+   */
+  async validateItem({ product_id, quantity, displayed_price }) {
+    const qty = parseInt(quantity, 10)
     if (!product_id) throw new Error("product_id is required")
     if (isNaN(qty) || qty <= 0) {
-      throw new Error("order_quantity must be an integer greater than 0")
+      throw new Error("quantity must be an integer greater than 0")
     }
+
+    return request(`${PAYMENT_BASE_URL}/checkout/validate`, {
+      method: "POST",
+      body: JSON.stringify({
+        product_id: String(product_id).trim(),
+        quantity: qty,
+        displayed_price: parseFloat(displayed_price),
+      }),
+    })
+  },
+
+  /**
+   * Stage 2: reserve stock, charge, and confirm. Requires the token from validateItem.
+   * Resolves with the order; check order.status ("CONFIRMED" or "FAILED").
+   */
+  async createOrder({ validation_token, product_id, payment_method }) {
+    if (!validation_token) throw new Error("validation_token is required")
 
     return request(`${PAYMENT_BASE_URL}/orders/`, {
       method: "POST",
       body: JSON.stringify({
-        product_id: String(product_id).trim(),
-        order_quantity: qty,
+        validation_token,
+        product_id: product_id ? String(product_id).trim() : undefined,
+        payment_method,
       }),
     })
   },

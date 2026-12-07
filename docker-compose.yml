@@ -1,0 +1,223 @@
+services:
+  # ============================================================================
+  # Datastores
+  # ============================================================================
+  postgres:
+    image: postgres:16-alpine
+    container_name: inventory_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USERNAME:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-password}
+      POSTGRES_DB: ${POSTGRES_DATABASE:-postgres}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USERNAME:-postgres} -d ${POSTGRES_DATABASE:-postgres}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    networks:
+      - app_network
+
+  redis:
+    image: redis:7-alpine
+    container_name: inventory_redis
+    restart: unless-stopped
+    command: redis-server --appendonly yes
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep PONG"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    networks:
+      - app_network
+
+  # ============================================================================
+  # Microservices
+  # ============================================================================
+  inventory-service:
+    build:
+      context: ./backend/inventory
+      dockerfile: Dockerfile
+    container_name: inventory_service
+    restart: unless-stopped
+    ports:
+      - "${INVENTORY_HOST_PORT:-8000}:8000"
+    environment:
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
+      INVENTORY_STREAM_KEY: ${INVENTORY_STREAM_KEY:-order_failed}
+      INVENTORY_CONSUMER_GROUP: ${INVENTORY_CONSUMER_GROUP:-inventory_group}
+      INVENTORY_CONSUMER_NAME: ${INVENTORY_CONSUMER_NAME:-inventory_consumer_1}
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8000/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks:
+      - app_network
+
+  payment-service:
+    build:
+      context: ./backend/payment
+      dockerfile: Dockerfile
+    container_name: payment_service
+    restart: unless-stopped
+    ports:
+      - "${PAYMENT_HOST_PORT:-8001}:8000"
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_USERNAME: ${POSTGRES_USERNAME:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-password}
+      POSTGRES_DATABASE: ${POSTGRES_DATABASE:-postgres}
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+      INVENTORY_SERVICE_URL: http://inventory-service:8000
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
+      VALIDATION_SECRET_KEY: ${VALIDATION_SECRET_KEY:?Set VALIDATION_SECRET_KEY (32+ chars) in .env}
+      TOKEN_TTL_SECONDS: ${TOKEN_TTL_SECONDS:-300}
+      GATEWAY_MODE: ${GATEWAY_MODE:-success}
+      GATEWAY_LATENCY_MS: ${GATEWAY_LATENCY_MS:-0}
+      ALLOW_CLIENT_GATEWAY_SIMULATION: ${ALLOW_CLIENT_GATEWAY_SIMULATION:-false}
+      SQL_ECHO: ${SQL_ECHO:-false}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8000/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks:
+      - app_network
+
+  # ============================================================================
+  # Stream Workers (same images as the services, different entrypoint)
+  # ============================================================================
+  inventory-worker:
+    build:
+      context: ./backend/inventory
+      dockerfile: Dockerfile
+    container_name: inventory_worker
+    restart: unless-stopped
+    command: ["python", "-u", "-m", "inventory.app.workers.consumer"]
+    environment:
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+      INVENTORY_STREAM_KEY: ${INVENTORY_STREAM_KEY:-order_failed}
+      INVENTORY_CONSUMER_GROUP: ${INVENTORY_CONSUMER_GROUP:-inventory_group}
+      INVENTORY_CONSUMER_NAME: ${INVENTORY_CONSUMER_NAME:-inventory_consumer_1}
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      disable: true  # image HEALTHCHECK curls :8000/health, which a worker does not serve
+    networks:
+      - app_network
+
+  payment-worker:
+    build:
+      context: ./backend/payment
+      dockerfile: Dockerfile
+    container_name: payment_worker
+    restart: unless-stopped
+    command: ["python", "-u", "-m", "payment.app.workers.consumer"]
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_USERNAME: ${POSTGRES_USERNAME:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-password}
+      POSTGRES_DATABASE: ${POSTGRES_DATABASE:-postgres}
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+      VALIDATION_SECRET_KEY: ${VALIDATION_SECRET_KEY:?Set VALIDATION_SECRET_KEY (32+ chars) in .env}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      disable: true
+    networks:
+      - app_network
+
+  # ============================================================================
+  # Background Worker
+  # ============================================================================
+  reconciliation-worker:
+    build:
+      context: ./workers/reconciliation-worker
+      dockerfile: Dockerfile
+    container_name: reconciliation_worker
+    restart: unless-stopped
+    environment:
+      INVENTORY_SERVICE_URL: http://inventory-service:8000
+      PAYMENT_SERVICE_URL: http://payment-service:8000
+      RECONCILIATION_INTERVAL_SECONDS: 30
+    depends_on:
+      inventory-service:
+        condition: service_healthy
+      payment-service:
+        condition: service_healthy
+    networks:
+      - app_network
+
+  # ============================================================================
+  # Frontend Application
+  # ============================================================================
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_URL: ${VITE_API_URL:-http://localhost:8000}
+        VITE_PAYMENT_API_URL: ${VITE_PAYMENT_API_URL:-http://localhost:8001}
+    container_name: frontend_app
+    restart: unless-stopped
+    ports:
+      - "${FRONTEND_PORT:-3000}:3000"
+    depends_on:
+      inventory-service:
+        condition: service_healthy
+      payment-service:
+        condition: service_healthy
+    networks:
+      - app_network
+
+# ==============================================================================
+# Persistent Volumes
+# ==============================================================================
+volumes:
+  postgres_data:
+    driver: local
+  redis_data:
+    driver: local
+
+# ==============================================================================
+# Networks
+# ==============================================================================
+networks:
+  app_network:
+    driver: bridge

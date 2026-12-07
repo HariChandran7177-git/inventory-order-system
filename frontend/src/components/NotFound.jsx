@@ -1,5 +1,5 @@
 import { Link } from "react-router-dom"
-import { Wrapper } from "./wrapper"
+import { Wrapper } from "./Wrapper"
 
 export const NotFound = () => {
   return (

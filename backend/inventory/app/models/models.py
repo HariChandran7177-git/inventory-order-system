@@ -1,8 +1,9 @@
 from datetime import datetime
-from typing import Optional
+from typing import Literal, Optional
+from uuid import UUID
 
 from loguru import logger
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from redis_om import HashModel
 
 
@@ -31,6 +32,8 @@ class Product(BaseRedisModel):
     name: str = Field(min_length=1, max_length=120)
     price: float = Field(ge=0)
     quantity: int = Field(ge=0)
+    initial_quantity: Optional[int] = Field(default=None)
+    confirmed_sold_units: int = Field(default=0)
     category: str = Field(default="Uncategorized")
     # Store timestamp as ISO 8601 string
     creation_time: str = Field(default_factory=lambda: datetime.now().isoformat())
@@ -74,6 +77,105 @@ class UpdateProduct(BaseModel):
                 "quantity": 10,
             }
         }
+
+
+class ReservationCreateRequest(BaseModel):
+    order_id: UUID = Field(
+        ...,
+        description="Unique order identifier strictly validated as a UUID4 string"
+    )
+    product_id: str = Field(
+        ...,
+        min_length=1,
+        max_length=120,
+        description="Primary key identifier of catalog product"
+    )
+    quantity: int = Field(
+        ...,
+        gt=0,
+        description="Units to reserve; must be strictly positive integer (>= 1)"
+    )
+    ttl_seconds: int = Field(
+        default=300,
+        gt=0,
+        le=86400,
+        description="Reservation time-to-live in seconds (1 to 86400)"
+    )
+
+    @field_validator("product_id")
+    def clean_product_id(cls, v: str) -> str:
+        s = v.strip()
+        if not s:
+            raise ValueError("product_id must not be empty or whitespace only")
+        return s
+
+
+# Backwards compatibility alias
+ReservationRequest = ReservationCreateRequest
+
+
+class ReservationResponse(BaseModel):
+    status: Literal["reserved"] = Field(
+        default="reserved",
+        description="Reservation confirmation status"
+    )
+    order_id: str = Field(..., description="UUID string of the order")
+    product_id: str = Field(..., description="Product ID string")
+    quantity: int = Field(..., description="Reserved units quantity")
+    remaining_stock: int = Field(..., ge=0, description="Available stock remaining after reservation")
+    expires_at: Optional[int] = Field(None, description="Unix timestamp of reservation expiry")
+    ttl_seconds: Optional[int] = Field(None, description="TTL duration in seconds")
+
+
+class ReservationConfirmResponse(BaseModel):
+    status: Literal["confirmed"] = Field(
+        default="confirmed",
+        description="Confirmation state"
+    )
+    order_id: str = Field(..., description="UUID string of confirmed order")
+
+
+class ReservationReleaseRequest(BaseModel):
+    reason: Optional[str] = Field(
+        default=None,
+        max_length=255,
+        description="Optional diagnostic reason for releasing reserved stock"
+    )
+
+
+# Backwards compatibility alias
+ReleaseRequest = ReservationReleaseRequest
+
+
+class ReservationReleaseResponse(BaseModel):
+    status: Literal["released"] = Field(
+        default="released",
+        description="Release state"
+    )
+    order_id: str = Field(..., description="UUID string of released order")
+    restored_stock: int = Field(
+        ...,
+        ge=0,
+        description="Quantity of units restored to inventory available stock"
+    )
+
+
+class ProductDetailResponse(BaseModel):
+    id: str = Field(..., description="Product ID")
+    pk: Optional[str] = Field(None, description="Primary key alias")
+    name: str = Field(..., min_length=1, max_length=120)
+    price: float = Field(..., ge=0.0)
+    quantity: int = Field(..., ge=0)
+    initial_quantity: Optional[int] = Field(default=None)
+    confirmed_sold_units: Optional[int] = Field(default=0)
+    category: str = Field(default="Uncategorized")
+    creation_time: Optional[str] = Field(default=None)
+
+
+class HealthCheckResponse(BaseModel):
+    status: Literal["ok", "unhealthy"] = Field(..., description="Health status string")
+    service: Literal["inventory"] = Field(default="inventory", description="Microservice name")
+    redis: Optional[str] = Field(default=None, description="Redis connectivity state")
 
 
 def _migrate_keys(

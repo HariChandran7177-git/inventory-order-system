@@ -92,9 +92,12 @@ async def product_format(pk: str) -> dict[str, str | float | int] | None:
         product = Product.get(pk)
         return {
             "id": product.pk if product.pk else "not found",
+            "pk": product.pk if product.pk else "not found",
             "name": product.name,
             "price": product.price,
             "quantity": product.quantity,
+            "initial_quantity": product.initial_quantity if product.initial_quantity is not None else int(product.quantity),
+            "confirmed_sold_units": getattr(product, "confirmed_sold_units", 0) or 0,
             "creation_time": product.creation_time,
             "category": getattr(product, "category", "Uncategorized"),
         }

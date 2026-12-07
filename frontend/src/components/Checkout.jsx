@@ -1,6 +1,6 @@
 import { useState, useId } from "react"
 import { Link } from "react-router-dom"
-import { Wrapper } from "./wrapper"
+import { Wrapper } from "./Wrapper"
 import { useCart } from "../context/CartContext"
 import { paymentApi } from "../api/client"
 import { formatPrice } from "../utils/formatters"
@@ -132,11 +132,32 @@ export const Checkout = () => {
 
     for (const item of cartItems) {
       try {
-        const order = await paymentApi.createOrder({
+        // Stage 1 for this item: a token that locks the price the customer agreed to.
+        const check = await paymentApi.validateItem({
           product_id: item.id,
-          order_quantity: item.quantity,
+          quantity: item.quantity,
+          displayed_price: item.price,
         })
-        created.push(order)
+        if (check.status !== "valid") {
+          errors.push(
+            check.status === "price_changed"
+              ? `${item.name}: price changed to ${check.current_price}, please review your cart`
+              : `${item.name}: only ${check.available_quantity ?? 0} left in stock`
+          )
+          continue
+        }
+
+        // Stage 2: reserve, charge, confirm.
+        const order = await paymentApi.createOrder({
+          validation_token: check.token,
+          product_id: item.id,
+          payment_method: paymentMethod === "card" ? "credit_card" : paymentMethod,
+        })
+        if (order.status === "CONFIRMED") {
+          created.push(order)
+        } else {
+          errors.push(`${item.name}: payment failed, nothing was charged`)
+        }
       } catch (err) {
         errors.push(`${item.name}: ${err.message}`)
       }

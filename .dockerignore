@@ -1,0 +1,16 @@
+**/.git
+**/.github
+**/.agents
+**/.pytest_cache
+**/.venv
+**/venv
+**/env
+**/__pycache__
+**/*.pyc
+**/*.pyo
+**/*.pyd
+**/node_modules
+**/dist
+**/.DS_Store
+**/*.log
+.env

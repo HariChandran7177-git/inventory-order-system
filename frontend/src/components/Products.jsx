@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react"
-import { Wrapper } from "./wrapper"
+import { Wrapper } from "./Wrapper"
 import { Link } from "react-router-dom"
 import { inventoryApi } from "../api/client"
 import { formatDate, formatPrice } from "../utils/formatters"

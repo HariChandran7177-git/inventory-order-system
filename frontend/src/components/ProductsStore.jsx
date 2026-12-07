@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react"
-import { Wrapper } from "./wrapper"
+import { Wrapper } from "./Wrapper"
 import { inventoryApi } from "../api/client"
 import { useCart } from "../context/CartContext"
 import { formatDate, formatPrice, parseQuantity, calculatePriceWithoutGst, calculateGstAmount, calculatePlatformFee, calculateOrderTotal } from "../utils/formatters"

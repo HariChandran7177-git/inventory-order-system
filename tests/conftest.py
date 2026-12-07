@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 import fnmatch
 import os
 import sys
-from typing import AsyncGenerator, Dict, List, Optional, Tuple
+from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple
 from unittest.mock import AsyncMock, MagicMock, patch
 import warnings
 
@@ -15,6 +15,11 @@ warnings.filterwarnings("ignore", category=UserWarning)
 backend_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "backend"))
 if backend_path not in sys.path:
     sys.path.insert(0, backend_path)
+
+# The payment service refuses to start without a signing secret; tests use a fixed one.
+os.environ.setdefault("VALIDATION_SECRET_KEY", "test-e2e-hmac-secret-key-32chars")
+# Tests drive gateway success/failure per request through mock_gateway.
+os.environ.setdefault("ALLOW_CLIENT_GATEWAY_SIMULATION", "true")
 
 import fakeredis
 import httpx
@@ -29,6 +34,16 @@ from inventory.app.models.models import Product
 from payment.app.db.postgresql import get_db
 from payment.app.main import app as payment_app
 from payment.app.models.models import Order
+
+
+def place_order(client, product_id: str, quantity: int, price: float):
+    """Checks out the way the UI does: POST /checkout/validate for a token, then POST /orders with it."""
+    check = client.post(
+        "/checkout/validate",
+        json={"product_id": product_id, "quantity": quantity, "displayed_price": price},
+    )
+    assert check.status_code == 200 and check.json()["status"] == "valid", check.text
+    return client.post("/orders/", json={"validation_token": check.json()["token"]})
 
 
 class MockAsyncRedisClient:
@@ -92,42 +107,82 @@ class MockAsyncSession:
     Implements all operations required by Payment Service without requiring a live PostgreSQL daemon.
     """
 
-    def __init__(self, storage: Optional[Dict[int, Order]] = None):
-        self.orders: Dict[int, Order] = storage if storage is not None else {}
-        self._next_id = max(self.orders.keys(), default=0) + 1
-        self._pending_adds: List[Order] = []
+    def __init__(self, storage: Optional[Dict[Any, Any]] = None):
+        self.orders: Dict[Any, Any] = storage if storage is not None else {}
+        self._next_id = max([k for k in self.orders.keys() if isinstance(k, int)], default=0) + 1
+        self._pending_adds: List[Any] = []
 
-    def add(self, instance: Order) -> None:
-        if instance.order_id is None:
+    def add(self, instance: Any) -> None:
+        if hasattr(instance, "order_id") and instance.order_id is None:
             instance.order_id = self._next_id
+            self._next_id += 1
+        elif hasattr(instance, "id") and instance.id is None:
+            instance.id = self._next_id
             self._next_id += 1
         self._pending_adds.append(instance)
 
     async def commit(self) -> None:
         for inst in self._pending_adds:
-            self.orders[inst.order_id] = inst
+            # payment_id first: Payment also carries order_id (FK) and would overwrite its Order.
+            if hasattr(inst, "payment_id") and inst.payment_id is not None:
+                self.orders[inst.payment_id] = inst
+            elif hasattr(inst, "order_id") and inst.order_id is not None:
+                self.orders[inst.order_id] = inst
+            elif hasattr(inst, "id") and inst.id is not None:
+                self.orders[inst.id] = inst
+            else:
+                self.orders[id(inst)] = inst
         self._pending_adds.clear()
 
-    async def refresh(self, instance: Order) -> None:
-        if instance.order_id in self.orders:
-            saved = self.orders[instance.order_id]
-            for field in instance.model_fields.keys():
+    async def refresh(self, instance: Any) -> None:
+        key = getattr(instance, "payment_id", getattr(instance, "order_id", getattr(instance, "id", None)))
+        if key in self.orders:
+            saved = self.orders[key]
+            for field in type(instance).model_fields.keys():
                 setattr(instance, field, getattr(saved, field))
 
-    async def get(self, entity_class, ident: int) -> Optional[Order]:
-        return self.orders.get(int(ident))
+    async def get(self, entity_class, ident: Any) -> Optional[Any]:
+        if ident in self.orders:
+            return self.orders[ident]
+        try:
+            ident_int = int(ident)
+            if ident_int in self.orders:
+                return self.orders[ident_int]
+        except (ValueError, TypeError):
+            pass
+        return self.orders.get(str(ident))
 
     async def exec(self, statement):
         mock_result = MagicMock()
-        statement_str = str(statement).lower()
-        all_orders = list(self.orders.values())
+        # literal_binds: plain str() renders ":product_id_1" instead of the value, so WHERE filters never match.
+        try:
+            statement_str = str(statement.compile(compile_kwargs={"literal_binds": True})).lower()
+        except Exception:
+            statement_str = str(statement).lower()
+        all_items = list(self.orders.values())
 
-        # Check if query is filtering for a specific order_id
-        filtered = all_orders
-        for order_id, order in self.orders.items():
-            if f"order_id = {order_id}" in statement_str or f"order.order_id = {order_id}" in statement_str:
-                filtered = [order]
-                break
+        # Check if query targets ReconciliationReport
+        filtered = []
+        for item in all_items:
+            cls_name = item.__class__.__name__.lower()
+            if "reconciliation" in statement_str:
+                if "reconciliation" in cls_name:
+                    if hasattr(item, "product_id") and item.product_id:
+                        if item.product_id.lower() in statement_str or "where" not in statement_str:
+                            filtered.append(item)
+                    else:
+                        filtered.append(item)
+            elif "order" in cls_name:
+                if hasattr(item, "order_id") and item.order_id:
+                    if f"order_id = {item.order_id}".lower() in statement_str or f"order.order_id = {item.order_id}".lower() in statement_str:
+                        filtered.append(item)
+                    elif "where" not in statement_str or "orders" in statement_str:
+                        filtered.append(item)
+                else:
+                    filtered.append(item)
+
+        if not filtered and "where" not in statement_str:
+            filtered = all_items
 
         mock_result.all.return_value = filtered
         mock_result.first.return_value = filtered[0] if filtered else None
@@ -135,14 +190,14 @@ class MockAsyncSession:
 
     async def execute(self, statement):
         mock_exec = MagicMock()
-        statement_str = str(statement).lower()
-        all_orders = list(self.orders.values())
-        mock_exec.scalars.return_value.first.return_value = all_orders[0] if all_orders else None
-        mock_exec.first.return_value = all_orders[0] if all_orders else None
+        all_items = list(self.orders.values())
+        mock_exec.scalars.return_value.first.return_value = all_items[0] if all_items else None
+        mock_exec.first.return_value = all_items[0] if all_items else None
         return mock_exec
 
-    async def delete(self, instance: Order) -> None:
-        self.orders.pop(instance.order_id, None)
+    async def delete(self, instance: Any) -> None:
+        key = getattr(instance, "payment_id", getattr(instance, "order_id", getattr(instance, "id", None)))
+        self.orders.pop(key, None)
 
     async def rollback(self) -> None:
         self._pending_adds.clear()
@@ -183,13 +238,8 @@ def setup_isolated_test_env():
 
     payment_app.router.lifespan_context = dummy_payment_lifespan
 
-    # Suppress background task delay and postgres connection
-    async def dummy_process_order(order_id: int):
-        pass
-
-    with patch("payment.app.services.process_service.ProcessService.process_order", side_effect=dummy_process_order), \
-         patch("payment.app.services.stream_service.get_redis_stream_client", return_value=fake_sync_redis), \
-         patch("payment.app.db.redis_stream.get_redis_stream_client", return_value=fake_sync_redis), \
+    with patch("payment.app.db.redis_stream.get_redis_stream_client", return_value=fake_sync_redis), \
+         patch("payment.app.events.producer.get_redis_stream_client", return_value=fake_sync_redis), \
          patch("inventory.app.db.redis.get_redis_om_client", return_value=fake_sync_redis), \
          patch("inventory.app.db.redis.get_redis_cache_client", return_value=mock_cache_backend.redis), \
          patch("inventory.app.main.get_redis_om_client", return_value=fake_sync_redis), \

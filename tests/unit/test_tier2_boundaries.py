@@ -67,22 +67,20 @@ def test_inventory_boundary_malformed_json_payload(inventory_client: TestClient)
 
 def test_order_boundary_quantity_zero(integrated_client: TestClient, inventory_client: TestClient):
     """
-    Tier 2: Order request with quantity 0.
+    Tier 2: Checkout with quantity 0 is rejected before any token is issued.
     """
     prod = inventory_client.post("/inventory/product", json={"name": "Item", "price": 10.0, "quantity": 5}).json()
-    res = integrated_client.post("/orders/", json={"product_id": prod["pk"], "order_quantity": 0})
-    # If accepted or rejected, status code is valid HTTP response (not 500)
-    assert res.status_code in [200, 400, 422]
+    res = integrated_client.post("/checkout/validate", json={"product_id": prod["pk"], "quantity": 0, "displayed_price": 10.0})
+    assert res.status_code == 422
 
 
 def test_order_boundary_negative_quantity(integrated_client: TestClient, inventory_client: TestClient):
     """
-    Tier 2: Negative order quantity must not result in 500 server crash.
+    Tier 2: Negative checkout quantity is rejected before any token is issued.
     """
     prod = inventory_client.post("/inventory/product", json={"name": "Item", "price": 10.0, "quantity": 5}).json()
-    res = integrated_client.post("/orders/", json={"product_id": prod["pk"], "order_quantity": -5})
-    # Should not produce internal server error
-    assert res.status_code in [400, 422, 200]
+    res = integrated_client.post("/checkout/validate", json={"product_id": prod["pk"], "quantity": -5, "displayed_price": 10.0})
+    assert res.status_code == 422
 
 
 def test_order_boundary_non_existent_ids(payment_client: TestClient):
@@ -96,10 +94,10 @@ def test_order_boundary_non_existent_ids(payment_client: TestClient):
 
 def test_order_boundary_malformed_json(payment_client: TestClient):
     """
-    Tier 2: Posting malformed order JSON returns 422 Unprocessable Entity.
+    Tier 2: Orders without a validation token, or with malformed JSON, return 422.
     """
-    res = payment_client.post("/orders/", json={"product_id": 12345, "order_quantity": "invalid_int"})
-    assert res.status_code in [400, 422]
+    res = payment_client.post("/orders/", json={"product_id": "abc", "order_quantity": 1})
+    assert res.status_code == 422  # the old token-less order path no longer exists
 
     empty_res = payment_client.post("/orders/", json={})
     assert empty_res.status_code == 422
@@ -107,9 +105,10 @@ def test_order_boundary_malformed_json(payment_client: TestClient):
 
 def test_order_boundary_extreme_order_quantity(integrated_client: TestClient, inventory_client: TestClient):
     """
-    Tier 2: Ordering huge integer far exceeding stock triggers clean 400.
+    Tier 2: Checkout for a huge quantity far exceeding stock reports out_of_stock and issues no token.
     """
     prod = inventory_client.post("/inventory/product", json={"name": "Rare Gem", "price": 1000.0, "quantity": 1}).json()
-    res = integrated_client.post("/orders/", json={"product_id": prod["pk"], "order_quantity": 999999999})
-    assert res.status_code == 400
-    assert "exceeds available stock" in res.json()["detail"]
+    res = integrated_client.post("/checkout/validate", json={"product_id": prod["pk"], "quantity": 999999999, "displayed_price": 1000.0})
+    assert res.status_code == 200
+    assert res.json()["status"] == "out_of_stock"
+    assert res.json()["token"] is None

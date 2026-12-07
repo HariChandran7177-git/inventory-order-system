@@ -1,6 +1,6 @@
 import { useState } from "react"
 import { useNavigate, Link } from "react-router-dom"
-import { Wrapper } from "./wrapper"
+import { Wrapper } from "./Wrapper"
 import { inventoryApi } from "../api/client"
 
 export const ProductsCreate = () => {

@@ -108,6 +108,43 @@ Interactive Swagger / OpenAPI interfaces are available at:
 
 ---
 
+### 1.7 Reserve Stock
+- **Endpoint:** `POST /reservations` (also `/inventory/reservations`)
+- **Request Body:** `{"order_id": "<uuid>", "product_id": "<pk>", "quantity": 2, "ttl_seconds": 300}`
+- Runs `reserve.lua`: checks and subtracts stock in one atomic step and records `reservation:{order_id}`
+  (`status = RESERVED`, `expires_at = now + ttl`). Repeating the same `order_id` returns the same reservation (idempotent).
+- **Responses:** `200` `{status: "reserved", remaining_stock, expires_at, ...}` · `400` insufficient stock
+  (`available_stock`, `requested_quantity`) · `404` product not found · `422` invalid body.
+
+### 1.8 Confirm Reservation
+- **Endpoint:** `POST /reservations/{order_id}/confirm`
+- Runs `confirm.lua`: `RESERVED → CONFIRMED`, adds the units to `confirmed_sold_units`. Idempotent.
+- **Responses:** `200` · `404` not found, already released, or **expired** · `422` order id is not a UUID.
+
+### 1.9 Release Reservation
+- **Endpoint:** `POST /reservations/{order_id}/release` · optional body `{"reason": "..."}`
+- Runs `release.lua`: `RESERVED → RELEASED`, returns the units to `quantity`, emits `reservation_released`. Idempotent;
+  a `CONFIRMED` reservation cannot be released (`400`).
+- **Responses:** `200` `{status: "released", restored_stock}` · `400` · `404` · `422`.
+
+### 1.10 Stock Audit
+- **Endpoint:** `GET /reservations/audit`
+- Per product: `expected = initial_quantity − confirmed_sold_units − units held by RESERVED reservations`, and `actual = quantity`;
+  plus every active reservation. Read with `SCAN` (non-blocking). Used by Payment's reconciliation.
+```json
+{
+  "products": [{"product_id": "01JBMX...", "expected": 7, "actual": 7}],
+  "active_reservations": [{"order_id": "<uuid>", "product_id": "01JBMX...", "quantity": 3, "expires_at": 1796201339}]
+}
+```
+
+### 1.11 Expire Stale Reservations (reaper)
+- **Endpoint:** `POST /reservations/expire`
+- Releases every `RESERVED` reservation whose `expires_at` has passed (reason `expired`). Called every 30 s by the reconciliation worker.
+- **Response:** `200` `{"released": ["<order_id>", ...], "count": 1}`
+
+---
+
 ## 2. Payment Service (Port 8001)
 
 ### 2.1 Health Probe
@@ -166,100 +203,99 @@ Interactive Swagger / OpenAPI interfaces are available at:
 
 ---
 
-### 2.3 List Orders
+### 2.3 Stage 1: Validate One Item (get a token)
+- **Endpoint:** `POST /checkout/validate`
+- **Request Body:** `{"product_id": "<pk>", "quantity": 2, "displayed_price": 100.0}` (`quantity > 0`, `displayed_price ≥ 0`)
+- Reads the live product from Inventory and returns one of:
+  - `status: "valid"` with `token` (HMAC-SHA256, valid 5 minutes, locks product, quantity and price), `fee`, `total`
+  - `status: "price_changed"` with `current_price` (no token)
+  - `status: "out_of_stock"` with `available_quantity` (no token; also for unknown products)
+- **Responses:** `200` · `422` invalid body · `502` Inventory unreachable.
+
+---
+
+### 2.4 Stage 2: Place Order
+- **Endpoint:** `POST /orders/`
+- **Request Body:**
+```json
+{
+  "validation_token": "<token from /checkout/validate>",
+  "product_id": "01JBMX9Q3Y4ABCDEF123456789",
+  "payment_method": "credit_card",
+  "mock_gateway": {"simulate": "success", "delay_ms": 0}
+}
+```
+`validation_token` is **required**. `product_id` is optional and must match the token. `mock_gateway`
+(`simulate`: `success` | `failure`, `delay_ms` 0-10000) is honoured only when the server sets
+`ALLOW_CLIENT_GATEWAY_SIMULATION=true` (tests, load tests); otherwise `GATEWAY_MODE` / `GATEWAY_LATENCY_MS` decide.
+Replaying a token returns the order it already created (the order id is derived from the token's nonce); it never charges twice.
+
+#### Order Processing Flow
+1. Verify the token's signature and expiry; product, quantity and price come from the token, never the client.
+2. Fee (one rule for quote, cart review, charge and UI): `fee_per_unit = 1.5% × price`, rounded half-up to the cent; `total = (price + fee_per_unit) × quantity`.
+3. Insert order `PENDING` → `POST /reservations` on Inventory → `RESERVED`.
+4. Charge through the payment gateway.
+5. Success: `POST /reservations/{id}/confirm`; only if Inventory confirms is the order `CONFIRMED` (emits `order_confirmed`).
+6. Decline, or confirm refused (reservation expired): order `FAILED`, reservation released, emits `order_failed`.
+7. A `payments` row records the outcome, including the gateway `provider_tx_id` when a charge succeeded but the confirm failed (refund needed).
+   A failed stream publish is logged and does not fail the request.
+
+#### Status Codes
+- `200 OK`: order returned with `status` `CONFIRMED` or `FAILED` (payment declined).
+- `400 Bad Request`: invalid/expired/tampered token, product mismatch, or insufficient stock at reservation time.
+- `422 Unprocessable Entity`: missing or empty `validation_token`.
+- `502 Bad Gateway`: Inventory unreachable (order recorded as `FAILED`).
+
+---
+
+### 2.5 List Orders
 - **Endpoint:** `GET /orders/`
-- **Response:** `200 OK` (Array of SQLModel orders sorted by `order_id` descending)
 ```json
 [
   {
-    "order_id": 1,
+    "order_id": "3f6c1e2a-...",
     "product_id": "01JBMX9Q3Y4ABCDEF123456789",
     "price": 100.0,
     "fee_per_unit": 1.5,
     "total": 203.0,
     "order_quantity": 2,
-    "status": "pending",
+    "status": "CONFIRMED",
     "created_at": "2026-11-14T10:30:00"
   }
 ]
 ```
 
----
+### 2.6 Get Order by ID
+- **Endpoint:** `GET /orders/{order_id}` · `200` order · `404` not found.
 
-### 2.3 Get Order by ID
-- **Endpoint:** `GET /orders/{order_id}`
-- **Responses:**
-  - `200 OK`: Order record.
-  - `404 Not Found`: Order not found.
+### 2.7 Update Order
+- **Endpoint:** `PUT /orders/{order_id}` · body: `{"status": "..."}` only; any other field (price, total, …) returns `422`.
+- Status changes must follow `PENDING → RESERVED → CONFIRMED | FAILED | EXPIRED`; anything else returns `409 Conflict`.
+- **Responses:** `200` · `404` · `409` · `422`.
 
----
+### 2.8 Delete Order
+- **Endpoint:** `DELETE /orders/{order_id}` · `200` deleted record · `404` not found.
 
-### 2.4 Place New Order
-- **Endpoint:** `POST /orders/`
-- **Request Body:**
-```json
-{
-  "product_id": "01JBMX9Q3Y4ABCDEF123456789",
-  "order_quantity": 2
-}
-```
-
-#### Order Processing Flow:
-1. Calls `GET http://localhost:8000/inventory/product/{product_id}` to validate current stock and price.
-2. Computes platform fee at **1.5%** of the shelf price (which includes 5% GST):
-   $$\text{fee\_per\_unit} = \text{round}(0.015 \times \text{unit\_price}, 2)$$
-   $$\text{total} = \text{round}((\text{unit\_price} + \text{fee\_per\_unit}) \times \text{order\_quantity}, 2)$$
-3. Inserts order into PostgreSQL with `status = 'pending'`.
-4. Publishes `order_completed` event to Redis Streams.
-5. Returns order record to client.
-
-#### Status Codes:
-- `200 OK`: Order placed and registered in `pending` state.
-- `400 Bad Request`: Requested quantity exceeds available inventory stock.
-- `404 Not Found`: Product ID not found in Inventory Service.
-- `422 Unprocessable Entity`: Invalid quantity $\le 0$ or missing fields.
-- `502 Bad Gateway`: Inventory Service is unreachable or returned invalid data.
+### 2.9 Run Reconciliation
+- **Endpoint:** `POST /reconciliation/run`
+- Fetches `GET /reservations/audit` from Inventory and reports:
+  - `STOCK_MISMATCH`: a product's `actual` stock differs from `expected` (also emitted to `reconciliation_alerts`)
+  - `ORPHANED_RESERVATION`: an active reservation whose order is `FAILED` or `EXPIRED`
+- Every finding is stored in the `reconciliation_reports` table.
+- **Responses:** `200` `{"status": "clean" | "discrepancies_found", "discrepancies": [...]}` · `502` Inventory audit unavailable (nothing was checked).
 
 ---
 
-### 2.5 Update Order
-- **Endpoint:** `PUT /orders/{order_id}`
-- **Request Body:** Subset of `status`, `total`, `order_quantity`.
-- **Implementation:** Atomic SQL execution using `.returning(Order)`.
-- **Responses:**
-  - `200 OK`: Updated order record.
-  - `404 Not Found`: Order not found.
+## 3. Redis Streams Events
 
----
+All field values are strings.
 
-### 2.6 Delete Order
-- **Endpoint:** `DELETE /orders/{order_id}`
-- **Responses:**
-  - `200 OK`: Confirmation of deletion.
-  - `404 Not Found`: Order not found.
+| Stream | Published by | Fields | Consumed by → effect |
+| :--- | :--- | :--- | :--- |
+| `order_confirmed` | Payment | `order_id`, `product_id`, `quantity`, `total`, `timestamp` | (no consumer yet) |
+| `order_failed` | Payment | `order_id`, `product_id`, `quantity`, `reason`, `timestamp` | inventory-worker → release the reservation (idempotent safety net) |
+| `reservation_released` | Inventory | `order_id`, `product_id`, `quantity`, `restored_stock`, `reason`, `timestamp` | payment-worker → order `PENDING`/`RESERVED` becomes `EXPIRED` |
+| `reconciliation_alerts` | Payment | `product_id`, `type`, `expected`, `actual`, `detected_at` | operators / monitoring |
 
----
-
-## 3. Asynchronous Redis Streams Event Payloads
-
-### 3.1 `order_completed` Stream
-Published by Payment API when an order is registered:
-```json
-{
-  "order_id": 101,
-  "product_id": "01JBMX9Q3Y4ABCDEF123456789",
-  "order_quantity": 2
-}
-```
-*Consumer:* Inventory background worker (`inventory.app.workers.consumer`) executes `LUA_ATOMIC_DECREMENT`.
-
----
-
-### 3.2 `refund_order` Stream
-Published by Inventory Worker if downstream stock check discovers stock was depleted:
-```json
-{
-  "order_id": 101
-}
-```
-*Consumer:* Payment background worker (`payment.app.workers.consumer`) updates PostgreSQL order status to `refunded`.
+Workers use consumer groups (`inventory_group`, `payment_group`), acknowledge only after handling, and reclaim
+unacknowledged events from the Pending Entries List on restart.

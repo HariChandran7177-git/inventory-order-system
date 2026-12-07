@@ -75,7 +75,11 @@ export function calculateGstAmount(unitPrice, gstRate = 0.05) {
  */
 export function calculatePlatformFee(unitPrice, rate = 0.015) {
   const price = typeof unitPrice === "number" ? unitPrice : parseFloat(unitPrice) || 0
-  return Math.round(price * rate * 100) / 100
+  // Integer math, half-up, same as the backend's Decimal rule: float price*rate*100 turns 11.00 into 0.16, not 0.17.
+  // shortcut: rate must have at most 3 decimals (0.015 = 15 per mille); widen the scale if that changes.
+  const cents = Math.round(price * 100)
+  const perMille = Math.round(rate * 1000)
+  return Math.floor((cents * perMille + 500) / 1000) / 100
 }
 
 /**

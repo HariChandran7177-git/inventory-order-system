@@ -24,13 +24,13 @@ Launch each service in a separate terminal:
 ```powershell
 npm run dev:inventory
 ```
-Or directly: `.\.venv\Scripts\uvicorn.exe inventory.app.main:app --port 8000 --reload`
+Or directly: `python -m uvicorn inventory.app.main:app --app-dir backend --port 8000 --reload`
 
 ### 2. Payment API (Port 8001)
 ```powershell
 npm run dev:payment
 ```
-Or directly: `.\.venv\Scripts\uvicorn.exe payment.app.main:app --port 8001 --reload`
+Or directly: `python -m uvicorn payment.app.main:app --app-dir backend --port 8001 --reload`
 
 ### 3. Frontend Storefront (Port 3000)
 ```powershell
@@ -39,20 +39,25 @@ npm run dev:frontend
 
 Open the storefront at `http://localhost:3000`, inventory docs at `http://localhost:8000/docs`, and payment docs at `http://localhost:8001/docs`. The admin inventory route is `http://localhost:3000/admin`.
 
-### 4. Background Stream Workers (Optional)
-To run asynchronous event processing for Redis Streams:
+### 4. Background Workers (recommended)
+They keep stock and order status consistent when something fails:
 
 ```powershell
-# Inventory consumer (stock decrement)
+# Inventory worker: order_failed -> releases the reservation (safety net)
 npm run dev:inventory-worker
 
-# Payment consumer (refunds)
+# Payment worker: reservation_released -> marks abandoned orders EXPIRED
 npm run dev:payment-worker
+
+# Reconciliation worker: every 30s releases expired reservations and runs the audit
+npm run dev:reconciliation-worker
 ```
+
+All `npm run dev:*` scripts call `python` directly, so run them with the virtual environment activated.
 
 ## Environment and Credentials
 
-`.env.example` provides local defaults. Copy it to `.env`, which is ignored by Git. The example PostgreSQL password is a development placeholder. There is no authentication configured for the APIs.
+`.env.example` provides local defaults. Copy it to `.env`, which is ignored by Git. **Set `VALIDATION_SECRET_KEY`** (32+ characters) in `.env`: the payment service refuses to start without it, because it signs checkout tokens. Generate one with `python -c "import secrets; print(secrets.token_hex(32))"`. The example PostgreSQL password is a development placeholder. There is no authentication configured for the APIs.
 
 ## Connectivity and Offline Behavior
 

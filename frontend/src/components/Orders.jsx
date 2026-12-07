@@ -1,8 +1,17 @@
 import { useEffect, useMemo, useState } from "react"
 import { Link } from "react-router-dom"
-import { Wrapper } from "./wrapper"
+import { Wrapper } from "./Wrapper"
 import { paymentApi } from "../api/client"
 import { formatDate, formatPrice } from "../utils/formatters"
+
+// Order lifecycle: PENDING -> RESERVED -> CONFIRMED | FAILED | EXPIRED
+const STATUS_GROUPS = {
+  in_progress: ["pending", "reserved"],
+  confirmed: ["confirmed"],
+  failed: ["failed", "expired"],
+}
+const statusGroup = status =>
+  Object.keys(STATUS_GROUPS).find(g => STATUS_GROUPS[g].includes(status?.toLowerCase()))
 
 export const Orders = () => {
   const [orders, setOrders] = useState([])
@@ -55,8 +64,7 @@ export const Orders = () => {
   const filteredOrders = useMemo(() => {
     return orders.filter(order => {
       const matchesStatus =
-        statusFilter === "all" ||
-        order.status?.toLowerCase() === statusFilter.toLowerCase()
+        statusFilter === "all" || statusGroup(order.status) === statusFilter
       const matchesSearch =
         searchQuery === "" ||
         String(order.order_id).includes(searchQuery) ||
@@ -66,9 +74,9 @@ export const Orders = () => {
   }, [orders, statusFilter, searchQuery])
 
   // Aggregate stats
-  const totalCompleted = orders.filter(o => o.status === "completed").length
-  const totalPending = orders.filter(o => o.status === "pending").length
-  const totalRefunded = orders.filter(o => o.status === "refunded").length
+  const totalConfirmed = orders.filter(o => statusGroup(o.status) === "confirmed").length
+  const totalInProgress = orders.filter(o => statusGroup(o.status) === "in_progress").length
+  const totalFailed = orders.filter(o => statusGroup(o.status) === "failed").length
 
   return (
     <Wrapper>
@@ -107,20 +115,20 @@ export const Orders = () => {
         </div>
         <div className="col-6 col-md-3">
           <div className="card shadow-sm border-0 border-start border-warning border-4 p-3 bg-white">
-            <div className="text-muted small text-uppercase fw-semibold">Pending Saga</div>
-            <div className="fs-3 fw-bold text-warning">{totalPending}</div>
+            <div className="text-muted small text-uppercase fw-semibold">In Progress</div>
+            <div className="fs-3 fw-bold text-warning">{totalInProgress}</div>
           </div>
         </div>
         <div className="col-6 col-md-3">
           <div className="card shadow-sm border-0 border-start border-success border-4 p-3 bg-white">
-            <div className="text-muted small text-uppercase fw-semibold">Completed</div>
-            <div className="fs-3 fw-bold text-success">{totalCompleted}</div>
+            <div className="text-muted small text-uppercase fw-semibold">Confirmed</div>
+            <div className="fs-3 fw-bold text-success">{totalConfirmed}</div>
           </div>
         </div>
         <div className="col-6 col-md-3">
           <div className="card shadow-sm border-0 border-start border-danger border-4 p-3 bg-white">
-            <div className="text-muted small text-uppercase fw-semibold">Refunded / Failed</div>
-            <div className="fs-3 fw-bold text-danger">{totalRefunded}</div>
+            <div className="text-muted small text-uppercase fw-semibold">Failed / Expired</div>
+            <div className="fs-3 fw-bold text-danger">{totalFailed}</div>
           </div>
         </div>
       </div>
@@ -170,24 +178,24 @@ export const Orders = () => {
               </button>
               <button
                 type="button"
-                className={`btn ${statusFilter === "completed" ? "btn-success" : "btn-outline-secondary"}`}
-                onClick={() => setStatusFilter("completed")}
+                className={`btn ${statusFilter === "confirmed" ? "btn-success" : "btn-outline-secondary"}`}
+                onClick={() => setStatusFilter("confirmed")}
               >
-                Completed
+                Confirmed
               </button>
               <button
                 type="button"
-                className={`btn ${statusFilter === "pending" ? "btn-warning" : "btn-outline-secondary"}`}
-                onClick={() => setStatusFilter("pending")}
+                className={`btn ${statusFilter === "in_progress" ? "btn-warning" : "btn-outline-secondary"}`}
+                onClick={() => setStatusFilter("in_progress")}
               >
-                Pending
+                In Progress
               </button>
               <button
                 type="button"
-                className={`btn ${statusFilter === "refunded" ? "btn-danger" : "btn-outline-secondary"}`}
-                onClick={() => setStatusFilter("refunded")}
+                className={`btn ${statusFilter === "failed" ? "btn-danger" : "btn-outline-secondary"}`}
+                onClick={() => setStatusFilter("failed")}
               >
-                Refunded
+                Failed / Expired
               </button>
             </div>
           </div>
@@ -236,17 +244,17 @@ export const Orders = () => {
                 {filteredOrders.map(order => {
                   let statusBadgeClass = "bg-secondary"
                   let statusIcon = "bi-question-circle"
-                  const st = order.status?.toLowerCase()
+                  const st = statusGroup(order.status)
 
-                  if (st === "completed") {
+                  if (st === "confirmed") {
                     statusBadgeClass = "bg-success"
                     statusIcon = "bi-check-circle"
-                  } else if (st === "pending") {
+                  } else if (st === "in_progress") {
                     statusBadgeClass = "bg-warning text-dark"
                     statusIcon = "bi-hourglass-split"
-                  } else if (st === "refunded") {
+                  } else if (st === "failed") {
                     statusBadgeClass = "bg-danger"
-                    statusIcon = "bi-arrow-counterclockwise"
+                    statusIcon = "bi-x-circle"
                   }
 
                   return (
